@@ -15,11 +15,13 @@ import asyncio
 import json
 import logging
 import os
+import time
 from typing import Protocol
 
 from .describe import describe
 from .geometry import alive, centroid, dist, nearest
 from .plan import GroupOrder, Lookahead, Plan
+from .playbooks import CATALOG, QuickPlan, expand, repair_plan
 
 # the rule-based general does not look ahead: the required look-ahead entries say so
 NO_LOOKAHEAD = [Lookahead(in_s=t, expect="(rule-based general: no look-ahead)") for t in (2, 5, 10)]
@@ -364,7 +366,7 @@ class ClaudeGeneral:
     strategy = ""
     last_usage: dict | None = None
 
-    def __init__(self, model: str = "claude-opus-5-5", effort: str = "low") -> None:
+    def __init__(self, model: str = "claude-sonnet-5-5", effort: str = "low") -> None:
         import anthropic
 
         self.client = anthropic.AsyncAnthropic()
@@ -376,8 +378,10 @@ class ClaudeGeneral:
     async def plan(self, start: BattleStart, state: State, previous: Plan | None) -> Plan:
         response = await self.client.beta.messages.parse(
             model=self.model,
-            max_tokens=16000,
-            system=system_prompt(self.rules, start.briefing, self.strategy),
+            max_tokens=8000,  # a plan is ~1-2k tokens; the cap bounds a runaway answer
+            # explicit cache breakpoint: the API only caches the fixed prompt when asked to (the CLI does it itself)
+            system=[{"type": "text", "text": system_prompt(self.rules, start.briefing, self.strategy),
+                     "cache_control": {"type": "ephemeral"}}],
             messages=[{"role": "user", "content": _user_message(start, state, previous)}],
             output_format=Plan,
             output_config={"effort": self.effort},
@@ -391,6 +395,178 @@ class ClaudeGeneral:
                            "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0,
                            "output": u.output_tokens}
         return response.parsed_output
+
+
+QUICK_PROMPT = """\
+You are the commanding general of an army in a real-time ancient battle (Rome: Total War). Every few seconds \
+you get a snapshot and answer FAST with a few playbook calls (below), not a full plan. Speed matters more than \
+polish: pick the obvious good play for each group of units. A slower, deeper plan arrives separately now and \
+then; you handle the moment-to-moment.
+
+""" + CATALOG + """
+
+Answer: intent (one short sentence), note (one short note to yourself), calls."""
+
+
+def quick_system_prompt(rules: str, strategy: str = "") -> str:
+    out = QUICK_PROMPT
+    rules, strategy = rule_lines(rules), rule_lines(strategy)
+    if rules:
+        out += "\n\nGAME RULES (always true):\n" + rules.strip()
+    if strategy:
+        out += "\n\nSTRATEGY (advice, weigh it):\n" + strategy.strip()
+    return out
+
+
+def _quick_message(start: BattleStart, state: State, previous: Plan | None) -> str:
+    msg = describe(start, state, start.terrain, static=False)
+    if start.notes:
+        msg += "\n\nYOUR NOTES (oldest first):\n" + "\n".join(f"  {t:.0f}s: {n}" for t, n in start.notes[-NOTES_SHOWN:])
+    if previous is not None:
+        msg += "\n\nCURRENT ORDERS:\n" + "\n".join(
+            f"  {g.name}: {g.task} units {g.unit_ids}" + (f" -> #{g.target_unit}" if g.target_unit else "")
+            + (f" -> {g.target_point}" if g.target_point else "") for g in previous.groups)
+    return msg + "\n\nGive the playbook calls."
+
+
+class QuickClaudeGeneral:
+    """Fast tier: a small model (Haiku) answers with playbook calls; code expands them into a Plan."""
+
+    rules = ""
+    strategy = ""
+    last_usage: dict | None = None
+
+    def __init__(self, model: str = "claude-haiku-5-5") -> None:
+        import anthropic
+
+        self.client = anthropic.AsyncAnthropic()
+        self.model = model
+
+    async def plan(self, start: BattleStart, state: State, previous: Plan | None) -> Plan:
+        kw = {} if "haiku" in self.model else {"output_config": {"effort": "low"}}  # Haiku has no effort levels
+        response = await self.client.messages.parse(
+            model=self.model,
+            max_tokens=1500,
+            system=[{"type": "text", "text": quick_system_prompt(self.rules, self.strategy),
+                     "cache_control": {"type": "ephemeral"}}],
+            messages=[{"role": "user", "content": _quick_message(start, state, previous)}],
+            output_format=QuickPlan,
+            **kw,
+        )
+        if response.stop_reason == "refusal" or response.parsed_output is None:
+            raise RuntimeError(f"no quick plan (stop_reason={response.stop_reason})")
+        u = response.usage
+        self.last_usage = {"input": u.input_tokens, "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0,
+                           "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0,
+                           "output": u.output_tokens, "tier": "quick"}
+        return expand(response.parsed_output, start, state, previous)
+
+
+DEEP_EVERY_S = 90.0  # battle seconds between deep plans
+DEEP_STALE_S = 45.0  # a deep plan older than this when it arrives is dropped
+DEEP_LOSS = 0.25  # fraction of our men lost since the last deep plan that calls for a new one
+REPAIR_MAX_S = 30.0  # real seconds a plan may be only repaired (no model) while out of contact
+CONTACT_M = 200.0
+
+
+class TieredGeneral:
+    """Fast by design. Only the cheap tiers block the planning loop:
+      repair - no model: drop dead units from the current plan (out of contact)
+      quick  - small model, playbook calls (in contact, ~1-2 s)
+      deep   - big model, full Plan; first plan blocks, later ones run in the BACKGROUND and are applied when they
+               arrive, while the executor and reflexes keep acting on the current plan."""
+
+    def __init__(self, deep: General, quick: General) -> None:
+        self.deep, self.quick = deep, quick
+        self.last_usage: dict | None = None
+        self._task: asyncio.Task | None = None
+        self._asked_t = 0.0
+        self._last_deep_t: float | None = None
+        self._men_at_deep = 0
+        self._contact_at_deep = False
+        self._last_model_at = 0.0
+
+    @property
+    def rules(self) -> str:
+        return self.deep.rules
+
+    @rules.setter
+    def rules(self, v: str) -> None:
+        self.deep.rules = self.quick.rules = v
+
+    @property
+    def strategy(self) -> str:
+        return self.deep.strategy
+
+    @strategy.setter
+    def strategy(self, v: str) -> None:
+        self.deep.strategy = self.quick.strategy = v
+
+    def describe(self) -> dict:
+        return {"backend": "tiered", "deep": getattr(self.deep, "model", "?"), "quick": getattr(self.quick, "model", "?")}
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+        for g in (self.deep, self.quick):
+            close = getattr(g, "close", None)
+            if close is not None:
+                await close()
+
+    @staticmethod
+    def _men(start: BattleStart, state: State) -> int:
+        return sum(u.soldiers for u in alive(state.units) if u.alliance == start.ai_alliance)
+
+    @staticmethod
+    def _contact(start: BattleStart, state: State) -> bool:
+        ours = [u for u in alive(state.units) if u.alliance == start.ai_alliance]
+        foes = alive(u for u in state.units if u.alliance != start.ai_alliance)
+        return any(dist(u, f) < CONTACT_M for u in ours for f in foes)
+
+    def _deep_due(self, start: BattleStart, state: State, contact: bool) -> bool:
+        if self._last_deep_t is None or state.t < self._last_deep_t:
+            return True
+        if state.t - self._last_deep_t >= DEEP_EVERY_S:
+            return True
+        if contact and not self._contact_at_deep:
+            return True
+        return self._men_at_deep > 0 and self._men(start, state) <= self._men_at_deep * (1 - DEEP_LOSS)
+
+    def _mark_deep(self, start: BattleStart, state: State, contact: bool) -> None:
+        self._last_deep_t, self._men_at_deep, self._contact_at_deep = state.t, self._men(start, state), contact
+
+    async def _run_deep(self, start: BattleStart, state: State, previous: Plan | None) -> Plan:
+        plan = await self.deep.plan(start, state, previous)
+        self.last_usage = {**(getattr(self.deep, "last_usage", None) or {}), "tier": "deep"}
+        return plan
+
+    async def plan(self, start: BattleStart, state: State, previous: Plan | None) -> Plan:
+        contact = self._contact(start, state)
+        if self._task is not None and self._task.done():  # a background deep plan arrived
+            task, self._task = self._task, None
+            try:
+                plan = task.result()
+            except asyncio.CancelledError:
+                plan = None
+            except Exception as e:
+                log.warning("deep plan failed: %s", e)
+                plan = None
+            if plan is not None and state.t - self._asked_t <= DEEP_STALE_S:
+                self._mark_deep(start, state, contact)
+                return repair_plan(plan, state, start)
+        if previous is None:  # the opening plan: nothing to act on yet, so wait for the big model
+            self._mark_deep(start, state, contact)
+            self._last_model_at = time.monotonic()
+            return await self._run_deep(start, state, None)
+        if self._task is None and self._deep_due(start, state, contact):
+            self._asked_t = state.t
+            self._task = asyncio.create_task(self._run_deep(start, state, previous))
+        if not contact and time.monotonic() - self._last_model_at < REPAIR_MAX_S:
+            self.last_usage = {"tier": "repair"}
+            return repair_plan(previous, state, start)
+        self._last_model_at = time.monotonic()
+        return await self.quick.plan(start, state, previous)
 
 
 def _find_claude_cli() -> str:
@@ -676,9 +852,12 @@ def _proxy(xy: tuple[float, float], like):
 
 
 def make_general(backend: str, model: str | None, base_url: str | None, effort: str, claude_bin: str | None = None,
-                 fresh_process: bool = False) -> General:
+                 fresh_process: bool = False, quick_model: str | None = None) -> General:
+    if backend == "tiered":  # fast: playbooks from a small model, big model in the background
+        return TieredGeneral(ClaudeGeneral(model or "claude-sonnet-5-5", effort),
+                             QuickClaudeGeneral(quick_model or "claude-haiku-5-5"))
     if backend == "claude":
-        return ClaudeGeneral(model or "claude-opus-5-5", effort)
+        return ClaudeGeneral(model or "claude-sonnet-5-5", effort)
     if backend == "claude-code":
         return ClaudeCodeGeneral(model or "claude-sonnet-5-5", effort, claude_bin, fresh_process)
     if backend == "openai":

@@ -218,6 +218,22 @@ Both are re-read before every battle.
 
 ---
 
+### Fast and cheap: `--backend tiered`
+
+```
+python -m rome_ai.server --backend tiered [--model claude-sonnet-5-5] [--quick-model claude-haiku-5-5]
+```
+
+Only cheap steps block the planning loop; the big model never makes the army wait.
+
+| tier | when | cost / latency |
+|------|------|----------------|
+| repair | out of contact: drop dead units from the current plan | no model, instant |
+| quick | in contact: a small model answers with a few *playbook* calls (`hold_line`, `charge`, `flank`, `screen`, `fall_back`, `withdraw`, see `rome_ai/playbooks.py`) that code expands into a full plan | ~50 output tokens per call |
+| deep | opening plan (blocks), then in the **background** every 90 s, at first contact, or after 25% losses; applied when it arrives, dropped if older than 45 s | full plan, Sonnet |
+
+The `claude` backend now also marks its fixed system prompt for prompt caching and defaults to Sonnet.
+
 ## 2. How it works
 
 ![Architecture](docs/img/architecture.svg)

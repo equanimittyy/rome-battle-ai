@@ -575,8 +575,9 @@ async def serve(host: str, port: int, general: General, plan_interval: float) ->
 def main() -> None:
     global RULES_FILE
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--backend", choices=["claude", "claude-code", "openai", "deepseek", "rule"], default="rule")
+    p.add_argument("--backend", choices=["claude", "tiered", "claude-code", "openai", "deepseek", "rule"], default="rule")
     p.add_argument("--model")
+    p.add_argument("--quick-model", help="tiered backend: small model for playbook calls (default claude-haiku-5-5)")
     p.add_argument("--base-url", help="OpenAI-compatible endpoint, e.g. Ollama")
     p.add_argument("--effort", default="low", help="Claude effort: low|medium|high|xhigh|max")
     p.add_argument("--claude-bin", help="path to the claude CLI (claude-code backend)")
@@ -593,7 +594,7 @@ def main() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
     if a.rules:
         RULES_FILE = a.rules
-    general = make_general(a.backend, a.model, a.base_url, a.effort, a.claude_bin, a.fresh_process)
+    general = make_general(a.backend, a.model, a.base_url, a.effort, a.claude_bin, a.fresh_process, a.quick_model)
     asyncio.run(serve(a.host, a.port, general, a.plan_interval))
 
 
